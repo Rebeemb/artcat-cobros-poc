@@ -1,68 +1,61 @@
 # Compliance as Code — política de Kyverno para los clústeres EKS de Artcat.
-# Bloquea (Enforce) cualquier Pod que no cumpla los controles de la arquitectura target (L12):
-#   T20 (escape de contenedor) y T06 (cadena de suministro).
-# Kyverno genera automáticamente las reglas equivalentes para Deployments, StatefulSets, etc.
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# Formato ValidatingPolicy (policies.kyverno.io) con expresiones CEL: Kyverno 1.20 retiró
+# la ejecución de las políticas heredadas kyverno.io/v1 ClusterPolicy.
+#
+# Rechaza (Deny) cualquier Pod o Deployment que no cumpla los controles de la arquitectura target (L12):
+#   T20 — escape de contenedor: sin contenedores privilegiados, sin root, sin escalamiento,
+#         sistema de archivos de solo lectura y sin capacidades extra.
+#   T06 — cadena de suministro: solo imágenes del registro autorizado y con versión fija.
+#   T16 — saturación: límites de CPU y memoria obligatorios.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
 metadata:
   name: artcat-pod-security
   annotations:
     policies.kyverno.io/title: Seguridad mínima de Pods en Artcat
-    policies.kyverno.io/category: Pod Security
     policies.kyverno.io/severity: high
-    policies.kyverno.io/description: >-
-      Exige contenedores sin root, sin escalamiento de privilegios, con sistema de archivos
-      de solo lectura, sin capacidades extra, con límites de recursos y con imágenes
-      versionadas del registro autorizado.
 spec:
-  background: true
-  rules:
-    - name: contenedor-sin-privilegios
-      match:
-        any:
-          - resources:
-              kinds: ["Pod"]
-      validate:
-        failureAction: Enforce
-        message: >-
-          T20: el contenedor no puede ser privilegiado; debe correr sin root, sin escalamiento de privilegios,
-          con sistema de archivos de solo lectura y quitando todas las capacidades (drop ALL).
-        pattern:
-          spec:
-            containers:
-              - securityContext:
-                  =(privileged): false
-                  runAsNonRoot: true
-                  allowPrivilegeEscalation: false
-                  readOnlyRootFilesystem: true
-                  capabilities:
-                    drop: ["ALL"]
-    - name: limites-de-recursos
-      match:
-        any:
-          - resources:
-              kinds: ["Pod"]
-      validate:
-        failureAction: Enforce
-        message: "T16: cada contenedor debe declarar límites de CPU y memoria."
-        pattern:
-          spec:
-            containers:
-              - resources:
-                  limits:
-                    cpu: "?*"
-                    memory: "?*"
-    - name: imagen-autorizada-y-versionada
-      match:
-        any:
-          - resources:
-              kinds: ["Pod"]
-      validate:
-        failureAction: Enforce
-        message: >-
-          T06: la imagen debe venir del registro autorizado (ghcr.io) y tener una versión
-          fija; no se permite la etiqueta "latest".
-        pattern:
-          spec:
-            containers:
-              - image: "ghcr.io/* & !*:latest"
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  variables:
+    # Los contenedores están en lugares distintos en un Pod y en un Deployment
+    - name: contenedores
+      expression: >-
+        object.kind == 'Pod' ? object.spec.containers : object.spec.template.spec.containers
+  validations:
+    - message: "T20: no se permiten contenedores privilegiados (privileged: true)."
+      expression: >-
+        variables.contenedores.all(c,
+          !(has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged == true))
+    - message: >-
+        T20: cada contenedor debe correr sin root, sin escalamiento de privilegios,
+        con sistema de archivos de solo lectura y quitando todas las capacidades (drop ALL).
+      expression: >-
+        variables.contenedores.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot == true &&
+          has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+          has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true &&
+          has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+          'ALL' in c.securityContext.capabilities.drop)
+    - message: "T16: cada contenedor debe declarar límites de CPU y memoria."
+      expression: >-
+        variables.contenedores.all(c,
+          has(c.resources) && has(c.resources.limits) &&
+          'cpu' in c.resources.limits && 'memory' in c.resources.limits)
+    - message: >-
+        T06: la imagen debe venir del registro autorizado (ghcr.io) y tener una versión fija;
+        no se permite la etiqueta "latest" ni imágenes sin etiqueta.
+      expression: >-
+        variables.contenedores.all(c,
+          c.image.startsWith('ghcr.io/') && !c.image.endsWith(':latest') &&
+          (c.image.split('/')[c.image.split('/').size() - 1].contains(':') || c.image.contains('@sha256:')))

@@ -92,14 +92,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: kyverno test — casos que pasan y casos que fallan
+      - name: Prueba POSITIVA — un Pod seguro se permite
         run: |
-          docker run --rm -v "$PWD/policies/kyverno:/p" ghcr.io/kyverno/kyverno-cli:latest \
-            test /p/pruebas --detailed-results
-      - name: kyverno apply — el Deployment real cumple la política
+          OUT=$(docker run --rm -v "$PWD:/src" ghcr.io/kyverno/kyverno-cli:latest \
+            apply /src/policies/kyverno/artcat-pod-security.yaml \
+            --resource /src/policies/kyverno/pruebas/pod-cumple.yaml 2>&1) || true
+          echo "$OUT"
+          echo "$OUT" | grep -Eq "fail: 0" && echo "RESULTADO: PERMITIDO (esperado)" || { echo "RESULTADO INESPERADO: el Pod seguro fue rechazado"; exit 1; }
+      - name: Prueba NEGATIVA — un Pod privilegiado se rechaza
         run: |
-          docker run --rm -v "$PWD:/src" ghcr.io/kyverno/kyverno-cli:latest \
-            apply /src/policies/kyverno/artcat-pod-security.yaml --resource /src/k8s/cobros.yaml
+          OUT=$(docker run --rm -v "$PWD:/src" ghcr.io/kyverno/kyverno-cli:latest \
+            apply /src/policies/kyverno/artcat-pod-security.yaml \
+            --resource /src/policies/kyverno/pruebas/pod-no-cumple.yaml 2>&1) || true
+          echo "$OUT"
+          echo "$OUT" | grep -Eq "fail: [1-9]" && echo "RESULTADO: RECHAZADO (esperado)" || { echo "RESULTADO INESPERADO: el Pod inseguro fue permitido"; exit 1; }
+      - name: El Deployment real del servicio cumple la política
+        run: |
+          OUT=$(docker run --rm -v "$PWD:/src" ghcr.io/kyverno/kyverno-cli:latest \
+            apply /src/policies/kyverno/artcat-pod-security.yaml --resource /src/k8s/cobros.yaml 2>&1) || true
+          echo "$OUT"
+          echo "$OUT" | grep -Eq "fail: 0" && echo "RESULTADO: CUMPLE" || { echo "El Deployment no cumple la política"; exit 1; }
 
   build:
     name: 7 · Build, escaneo de imagen, SBOM y firma (Cosign)

@@ -1,0 +1,5 @@
+# Falsos positivos revisados manualmente (triage documentado en la L13):
+# k8s/secretos-externos.yaml contiene NOMBRES de llaves de AWS Secrets Manager
+# ("token_comercio_a"), no valores secretos. El valor real nunca está en el repositorio.
+db0cf48b942553bf02faa087d6eceb2efafeb23e:k8s/secretos-externos.yaml:generic-api-key:20
+db0cf48b942553bf02faa087d6eceb2efafeb23e:k8s/secretos-externos.yaml:generic-api-key:24
