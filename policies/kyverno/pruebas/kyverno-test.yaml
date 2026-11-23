@@ -1,0 +1,41 @@
+# Prueba automatizada de la política (se ejecuta en el pipeline con "kyverno test")
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: artcat-pod-security
+policies:
+  - ../artcat-pod-security.yaml
+resources:
+  - pod-cumple.yaml
+  - pod-no-cumple.yaml
+results:
+  - policy: artcat-pod-security
+    rule: contenedor-sin-privilegios
+    resources: ["cobros-cumple"]
+    kind: Pod
+    result: pass
+  - policy: artcat-pod-security
+    rule: contenedor-sin-privilegios
+    resources: ["cobros-no-cumple"]
+    kind: Pod
+    result: fail
+  - policy: artcat-pod-security
+    rule: limites-de-recursos
+    resources: ["cobros-cumple"]
+    kind: Pod
+    result: pass
+  - policy: artcat-pod-security
+    rule: limites-de-recursos
+    resources: ["cobros-no-cumple"]
+    kind: Pod
+    result: fail
+  - policy: artcat-pod-security
+    rule: imagen-autorizada-y-versionada
+    resources: ["cobros-cumple"]
+    kind: Pod
+    result: pass
+  - policy: artcat-pod-security
+    rule: imagen-autorizada-y-versionada
+    resources: ["cobros-no-cumple"]
+    kind: Pod
+    result: fail

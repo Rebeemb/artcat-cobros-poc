@@ -1,0 +1,68 @@
+# Compliance as Code — política de Kyverno para los clústeres EKS de Artcat.
+# Bloquea (Enforce) cualquier Pod que no cumpla los controles de la arquitectura target (L12):
+#   T20 (escape de contenedor) y T06 (cadena de suministro).
+# Kyverno genera automáticamente las reglas equivalentes para Deployments, StatefulSets, etc.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: artcat-pod-security
+  annotations:
+    policies.kyverno.io/title: Seguridad mínima de Pods en Artcat
+    policies.kyverno.io/category: Pod Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Exige contenedores sin root, sin escalamiento de privilegios, con sistema de archivos
+      de solo lectura, sin capacidades extra, con límites de recursos y con imágenes
+      versionadas del registro autorizado.
+spec:
+  background: true
+  rules:
+    - name: contenedor-sin-privilegios
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: >-
+          T20: el contenedor no puede ser privilegiado; debe correr sin root, sin escalamiento de privilegios,
+          con sistema de archivos de solo lectura y quitando todas las capacidades (drop ALL).
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  =(privileged): false
+                  runAsNonRoot: true
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities:
+                    drop: ["ALL"]
+    - name: limites-de-recursos
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: "T16: cada contenedor debe declarar límites de CPU y memoria."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  limits:
+                    cpu: "?*"
+                    memory: "?*"
+    - name: imagen-autorizada-y-versionada
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      validate:
+        failureAction: Enforce
+        message: >-
+          T06: la imagen debe venir del registro autorizado (ghcr.io) y tener una versión
+          fija; no se permite la etiqueta "latest".
+        pattern:
+          spec:
+            containers:
+              - image: "ghcr.io/* & !*:latest"

@@ -1,0 +1,14 @@
+# Caso que FALLA: Pod inseguro (privilegiado, como root, imagen "latest" de un registro no autorizado)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cobros-no-cumple
+  namespace: cobros
+spec:
+  containers:
+    - name: cobros
+      image: docker.io/library/nginx:latest
+      securityContext:
+        privileged: true
+        allowPrivilegeEscalation: true
+        runAsUser: 0

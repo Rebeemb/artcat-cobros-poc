@@ -1,0 +1,4 @@
+# Versiones fijadas (pinning) para builds reproducibles; Trivy las revisa en cada ejecución.
+flask==2.2.2
+werkzeug==2.2.2
+gunicorn==20.1.0

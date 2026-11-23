@@ -1,0 +1,24 @@
+# Caso que PASA: Pod configurado según la arquitectura target
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cobros-cumple
+  namespace: cobros
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: cobros
+      image: ghcr.io/artcat/artcat-cobros-poc:1.0.0
+      securityContext:
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi

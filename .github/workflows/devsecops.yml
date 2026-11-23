@@ -1,0 +1,177 @@
+# Artcat — pipeline CI/CD seguro del servicio de cobros (PoC L13)
+# Etapas: pruebas de seguridad → secretos → SAST → SCA → IaC → compliance as code
+#         → build + escaneo de imagen + SBOM + firma con Cosign → DAST
+# Si una etapa de seguridad falla, la imagen NO se construye ni se publica.
+name: DevSecOps Artcat
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pruebas:
+    name: 1 · Pruebas de seguridad (BOLA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Instalar dependencias
+        run: pip install -r app/requirements.txt -r app/requirements-dev.txt
+      - name: Ejecutar pruebas (incluye T11 BOLA y T12 exposición de datos)
+        working-directory: app
+        run: python -m pytest -v
+
+  secretos:
+    name: 2 · Escaneo de secretos (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0           # revisa TODO el historial, no solo el último commit
+      - name: Gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest \
+            detect --source /repo --no-banner --redact -v
+
+  sast:
+    name: 3 · SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep (reglas Python, Flask y OWASP Top 10)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest \
+            semgrep scan --config p/python --config p/flask --config p/owasp-top-ten \
+            --error --metrics=off app/
+
+  sca:
+    name: 4 · SCA de dependencias (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy — vulnerabilidades ALTAS y CRÍTICAS en dependencias
+        run: |
+          docker run --rm -v "$PWD:/src" aquasec/trivy:latest fs \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress /src/app
+
+  iac:
+    name: 5 · IaC (Terraform + Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform fmt y validate
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Checkov — Terraform
+        run: |
+          docker run --rm -v "$PWD:/src" bridgecrew/checkov:latest \
+            -d /src/terraform --framework terraform --compact --quiet
+      - name: Checkov — manifiestos de Kubernetes
+        run: |
+          docker run --rm -v "$PWD:/src" bridgecrew/checkov:latest \
+            -d /src/k8s --framework kubernetes --compact --quiet
+
+  politicas:
+    name: 6 · Compliance as Code (Kyverno)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: kyverno test — casos que pasan y casos que fallan
+        run: |
+          docker run --rm -v "$PWD/policies/kyverno:/p" ghcr.io/kyverno/kyverno-cli:latest \
+            test /p/pruebas --detailed-results
+      - name: kyverno apply — el Deployment real cumple la política
+        run: |
+          docker run --rm -v "$PWD:/src" ghcr.io/kyverno/kyverno-cli:latest \
+            apply /src/policies/kyverno/artcat-pod-security.yaml --resource /src/k8s/cobros.yaml
+
+  build:
+    name: 7 · Build, escaneo de imagen, SBOM y firma (Cosign)
+    needs: [pruebas, secretos, sast, sca, iac, politicas]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write              # publicar la imagen en GitHub Container Registry
+      id-token: write              # firma keyless de Cosign con la identidad OIDC del pipeline
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nombre de la imagen
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Construir imagen
+        run: docker build -t "$IMAGE:${GITHUB_SHA}" -t "$IMAGE:1.0.0" .
+      - name: Trivy — escaneo de la imagen construida
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$IMAGE:${GITHUB_SHA}"
+      - name: Generar SBOM (Syft) en CycloneDX y SPDX
+        run: |
+          mkdir -p sbom
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/out" anchore/syft:latest \
+            "docker:$IMAGE:${GITHUB_SHA}" -o "cyclonedx-json=/out/sbom.cdx.json" -o "spdx-json=/out/sbom.spdx.json"
+          ls -la sbom
+      - name: Publicar en GitHub Container Registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:${GITHUB_SHA}"
+          docker push "$IMAGE:1.0.0"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:${GITHUB_SHA}")
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "Imagen publicada: $DIGEST"
+      - uses: sigstore/cosign-installer@v3
+      - name: Firmar la imagen (Cosign keyless) y adjuntar el SBOM como atestación
+        run: |
+          cosign sign --yes "$DIGEST"
+          cosign attest --yes --type cyclonedx --predicate sbom/sbom.cdx.json "$DIGEST"
+      - name: Verificar firma y atestación
+        run: |
+          ID="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/devsecops.yml@${GITHUB_REF}"
+          cosign verify "$DIGEST" \
+            --certificate-identity "$ID" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign verify-attestation "$DIGEST" --type cyclonedx \
+            --certificate-identity "$ID" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Firma y SBOM verificados para $DIGEST"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom/
+
+  dast:
+    name: 8 · DAST (OWASP ZAP)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Levantar el servicio
+        run: |
+          docker build -t cobros:dast .
+          docker run -d --name cobros -p 8080:8080 --read-only --tmpfs /tmp cobros:dast
+          for i in $(seq 1 20); do curl -fs http://localhost:8080/health && break; sleep 2; done
+      - name: ZAP baseline
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:8080 -r zap-reporte.html -J zap-reporte.json -I
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-reporte
+          path: zap/

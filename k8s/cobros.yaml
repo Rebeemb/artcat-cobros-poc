@@ -1,0 +1,190 @@
+# Artcat — servicio de cobros a comercios en Kubernetes (EKS)
+# Incluye: Namespace, ServiceAccount, RBAC de privilegio mínimo, Deployment con securityContext
+# restrictivo, Service y NetworkPolicy de "denegar todo por defecto".
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cobros
+  labels:
+    # Pod Security Admission: nivel "restricted" (el más estricto de Kubernetes)
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cobros
+  namespace: cobros
+automountServiceAccountToken: false
+---
+# RBAC: el servicio solo puede LEER el ConfigMap de su propia configuración. Nada más.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cobros-lectura-config
+  namespace: cobros
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["cobros-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cobros-lectura-config
+  namespace: cobros
+subjects:
+  - kind: ServiceAccount
+    name: cobros
+    namespace: cobros
+roleRef:
+  kind: Role
+  name: cobros-lectura-config
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cobros
+  namespace: cobros
+  labels:
+    app: cobros
+  annotations:
+    # Excepciones justificadas para Checkov (documentadas, no silenciadas)
+    checkov.io/skip1: CKV_K8S_43=El pipeline despliega por digest firmado; el manifiesto usa la versión para legibilidad
+    checkov.io/skip2: CKV_K8S_35=Los secretos los sincroniza External Secrets desde AWS Secrets Manager; montarlos como archivo queda para la fase 2
+spec:
+  replicas: 3                     # una réplica por zona de disponibilidad
+  selector:
+    matchLabels:
+      app: cobros
+  template:
+    metadata:
+      labels:
+        app: cobros
+    spec:
+      serviceAccountName: cobros
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: cobros
+      containers:
+        - name: cobros
+          # En producción se despliega por digest (sha256) de la imagen firmada con Cosign.
+          image: ghcr.io/rebeemb/artcat-cobros-poc:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          env:
+            # Los tokens vienen de AWS Secrets Manager mediante External Secrets Operator
+            - name: DEMO_TOKEN_COMERCIO_A
+              valueFrom:
+                secretKeyRef:
+                  name: cobros-secretos
+                  key: token-comercio-a
+            - name: DEMO_TOKEN_COMERCIO_B
+              valueFrom:
+                secretKeyRef:
+                  name: cobros-secretos
+                  key: token-comercio-b
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cobros
+  namespace: cobros
+spec:
+  selector:
+    app: cobros
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# NetworkPolicy 1: denegar todo el tráfico de entrada y salida por defecto en el namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: denegar-todo
+  namespace: cobros
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+# NetworkPolicy 2: permitir solo lo necesario para el servicio de cobros
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cobros-permitido
+  namespace: cobros
+spec:
+  podSelector:
+    matchLabels:
+      app: cobros
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:                         # solo desde el namespace del ingress / API Gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    - to:                           # resolución DNS del clúster
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+    - to:                           # servicio de pagos (mismo clúster)
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pagos
+      ports:
+        - port: 8080
+          protocol: TCP
