@@ -18,6 +18,9 @@ LABEL org.opencontainers.image.title="artcat-cobros" \
 # Parches de seguridad del sistema base y usuario sin privilegios (UID fijo para Kubernetes)
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
+    # Sin gestor de paquetes en ejecución: se quitan pip, setuptools y sus dependencias internas
+    && python -m pip uninstall -y pip setuptools wheel || true \
+    && rm -rf /usr/local/lib/python3.13/ensurepip \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
 
