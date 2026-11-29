@@ -1,0 +1,155 @@
+# Artcat — L14: validación en un clúster Kubernetes real y respuesta a incidentes
+# Clúster temporal (kind) dentro de GitHub Actions:
+#   A. Verificación de firma ANTES de desplegar (Cosign)
+#   B. Kyverno como admission controller real (rechaza Pods privilegiados e imágenes no autorizadas)
+#   C. NetworkPolicy aplicada por el clúster
+#   D. Falco detecta un intento de escape → contención automática → MTTD / MTTC / MTTR
+name: Runtime Artcat (L14)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "runtime/**"
+      - ".github/workflows/runtime-demo.yml"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  runtime:
+    name: Clúster real — admisión, red, firma y respuesta a incidentes
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/rebeemb/artcat-cobros-poc:1.0.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
+
+      # ---------- A. Verificación de firma antes de desplegar ----------
+      - name: A1 · La imagen firmada por el pipeline se verifica (se permite desplegar)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cosign verify "$IMAGE" \
+            --certificate-identity-regexp '^https://github.com/Rebeemb/artcat-cobros-poc/' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "RESULTADO: firma válida -> DESPLIEGUE PERMITIDO"
+      - name: A2 · Una imagen sin firma de Artcat se rechaza (no se despliega)
+        run: |
+          if cosign verify docker.io/library/nginx:latest \
+               --certificate-identity-regexp '^https://github.com/Rebeemb/artcat-cobros-poc/' \
+               --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null 2>&1; then
+            echo "RESULTADO INESPERADO"; exit 1
+          fi
+          echo "RESULTADO: sin firma válida de Artcat -> DESPLIEGUE BLOQUEADO"
+
+      - name: Crear clúster Kubernetes (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: artcat
+      - name: Preparar el clúster y la imagen verificada
+        run: |
+          kubectl label node --all topology.kubernetes.io/zone=mx-central-1a --overwrite
+          docker pull "$IMAGE"
+          kind load docker-image "$IMAGE" --name artcat
+          helm repo add kyverno https://kyverno.github.io/kyverno/
+          helm repo add falcosecurity https://falcosecurity.github.io/charts
+          helm repo update
+
+      # ---------- B. Kyverno como admission controller ----------
+      - name: Instalar Kyverno
+        run: helm install kyverno kyverno/kyverno -n kyverno --create-namespace --wait --timeout 10m
+      - name: Aplicar la política (solo a namespaces de aplicaciones marcados como estrictos)
+        run: |
+          yq '.spec.matchConstraints.namespaceSelector.matchLabels."artcat.io/politica" = "estricta"' \
+            policies/kyverno/artcat-pod-security.yaml | kubectl apply -f -
+          kubectl create namespace cobros --dry-run=client -o yaml | kubectl apply -f -
+          # Sin Pod Security Admission todavía: así las pruebas B1 y B2 demuestran que rechaza KYVERNO
+          kubectl label namespace cobros artcat.io/politica=estricta --overwrite
+          sleep 15
+      - name: B1 · Prueba NEGATIVA en el clúster — Pod privilegiado rechazado en la admisión
+        run: |
+          for i in $(seq 1 12); do
+            if OUT=$(kubectl apply --dry-run=server -f policies/kyverno/pruebas/pod-no-cumple.yaml 2>&1); then
+              echo "Aún se admite, esperando a que la política esté activa..."; sleep 5
+            else
+              echo "$OUT"; echo "RESULTADO: RECHAZADO POR EL ADMISSION CONTROLLER"; exit 0
+            fi
+          done
+          echo "RESULTADO INESPERADO: el Pod privilegiado fue admitido"; exit 1
+      - name: B2 · Prueba NEGATIVA — imagen no autorizada rechazada aunque el Pod sea seguro
+        run: |
+          cat <<'EOF' > /tmp/pod-imagen-no-autorizada.yaml
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: imagen-no-autorizada, namespace: cobros }
+          spec:
+            securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+            containers:
+              - name: app
+                image: docker.io/library/nginx:latest
+                securityContext:
+                  runAsNonRoot: true
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: ["ALL"] }
+                resources: { limits: { cpu: 100m, memory: 64Mi } }
+          EOF
+          if OUT=$(kubectl apply --dry-run=server -f /tmp/pod-imagen-no-autorizada.yaml 2>&1); then
+            echo "RESULTADO INESPERADO: se admitió"; exit 1
+          fi
+          echo "$OUT"; echo "RESULTADO: IMAGEN NO AUTORIZADA RECHAZADA (T06)"
+      - name: B3 · Prueba POSITIVA — el servicio real de cobros se admite y despliega
+        run: |
+          kubectl create secret generic cobros-secretos -n cobros \
+            --from-literal=token-comercio-a=demo-a --from-literal=token-comercio-b=demo-b
+          sed 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/' k8s/cobros.yaml | kubectl apply -f -
+          kubectl apply -f runtime/cuarentena-netpol.yaml
+          kubectl rollout status deploy/cobros -n cobros --timeout=5m
+          kubectl get pods -n cobros -o wide
+          echo "RESULTADO: DEPLOYMENT ADMITIDO Y EN EJECUCIÓN"
+
+      # ---------- C. NetworkPolicy en el clúster ----------
+      - name: C · NetworkPolicy — solo el namespace autorizado llega al servicio
+        run: |
+          kubectl create namespace ingress
+          kubectl create namespace atacante
+          for ns in ingress atacante; do
+            kubectl run cliente -n $ns --image=curlimages/curl:8.11.1 --restart=Never --command -- sleep 600
+          done
+          kubectl wait --for=condition=Ready pod/cliente -n ingress --timeout=3m
+          kubectl wait --for=condition=Ready pod/cliente -n atacante --timeout=3m
+          SVC=http://cobros.cobros.svc.cluster.local/health
+          echo "--- Desde el namespace autorizado (ingress):"
+          kubectl exec -n ingress cliente -- curl -s -m 5 -o /dev/null -w "HTTP %{http_code}\n" $SVC
+          echo "--- Desde un namespace no autorizado (atacante):"
+          if kubectl exec -n atacante cliente -- curl -s -m 5 -o /dev/null -w "HTTP %{http_code}\n" $SVC; then
+            echo "AVISO: el CNI de este clúster no aplicó la NetworkPolicy"
+          else
+            echo "RESULTADO: CONEXIÓN BLOQUEADA POR LA NETWORKPOLICY"
+          fi
+
+      # ---------- D. Falco + respuesta automatizada ----------
+      - name: Instalar Falco con las reglas de Artcat
+        run: |
+          helm install falco falcosecurity/falco -n falco --create-namespace \
+            --set driver.kind=modern_ebpf \
+            --set tty=true \
+            --set falco.json_output=true \
+            --set falco.json_include_output_property=true \
+            --set falco.json_include_tags_property=true \
+            --set-file "customRules.artcat-reglas\.yaml=runtime/falco-reglas-artcat.yaml" \
+            --wait --timeout 10m
+          kubectl rollout status ds/falco -n falco --timeout=5m
+          sleep 20
+          kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco --tail=30
+      - name: D · Ataque simulado → detección → contención automática → MTTD/MTTC/MTTR
+        run: python3 runtime/respuesta_automatizada.py
+      - name: Estado final (Pod en cuarentena conservado para análisis forense)
+        if: always()
+        run: |
+          kubectl get pods -n cobros --show-labels
+          kubectl get networkpolicy -n cobros

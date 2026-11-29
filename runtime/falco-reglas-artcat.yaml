@@ -1,0 +1,54 @@
+# Reglas de Falco de Artcat (L14) — detección por comportamiento en tiempo de ejecución.
+# Cada regla se vincula a una amenaza del threat model STRIDE (L12) y a una técnica de MITRE ATT&CK.
+# El servicio de cobros es de solo lectura, sin root y sin capacidades (L13): estas acciones
+# NUNCA ocurren en operación normal, por lo que la confianza de detección es alta.
+
+- rule: Artcat - Shell en contenedor de cobros
+  desc: >
+    T20. El servicio de cobros nunca abre una terminal. Una shell indica intrusión,
+    explotación o acceso no autorizado (precursor de escape de contenedor).
+  condition: >
+    spawned_process and container and k8s.ns.name = "cobros"
+    and proc.name in (shell_binaries)
+  output: >
+    Artcat T20 shell en contenedor de cobros (pod=%k8s.pod.name ns=%k8s.ns.name
+    proceso=%proc.name comando=%proc.cmdline usuario=%user.uid imagen=%container.image.repository)
+  priority: CRITICAL
+  tags: [artcat, T20, mitre_execution, T1059]
+
+- rule: Artcat - Binario ejecutado desde zona escribible
+  desc: >
+    T06. El sistema de archivos es de solo lectura; lo único escribible es /tmp.
+    Cualquier binario ejecutado desde ahí no venía en la imagen firmada con Cosign.
+  condition: >
+    spawned_process and container and k8s.ns.name = "cobros"
+    and (proc.exepath startswith "/tmp/" or proc.exepath startswith "/dev/shm/")
+  output: >
+    Artcat T06 binario fuera de la imagen firmada (pod=%k8s.pod.name ns=%k8s.ns.name
+    ejecutable=%proc.exepath comando=%proc.cmdline)
+  priority: CRITICAL
+  tags: [artcat, T06, mitre_command_and_control, T1105]
+
+- rule: Artcat - Herramienta de escape al nodo
+  desc: T20. Uso de nsenter, unshare o mount dentro del contenedor (intento de escape al host).
+  condition: >
+    spawned_process and container and k8s.ns.name = "cobros"
+    and proc.name in (nsenter, unshare, mount, chroot)
+  output: >
+    Artcat T20 intento de escape al nodo (pod=%k8s.pod.name ns=%k8s.ns.name
+    herramienta=%proc.name comando=%proc.cmdline)
+  priority: CRITICAL
+  tags: [artcat, T20, mitre_privilege_escalation, T1611]
+
+- rule: Artcat - Lectura del token de Kubernetes
+  desc: >
+    T19. El servicio no monta el token de su cuenta de servicio (automountServiceAccountToken: false);
+    cualquier intento de leerlo es reconocimiento de credenciales.
+  condition: >
+    open_read and container and k8s.ns.name = "cobros"
+    and fd.name startswith "/var/run/secrets/kubernetes.io/serviceaccount"
+  output: >
+    Artcat T19 intento de leer el token de Kubernetes (pod=%k8s.pod.name ns=%k8s.ns.name
+    archivo=%fd.name proceso=%proc.name)
+  priority: WARNING
+  tags: [artcat, T19, mitre_credential_access, T1528]

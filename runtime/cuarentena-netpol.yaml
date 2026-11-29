@@ -1,0 +1,12 @@
+# Contención (SOAR): un Pod marcado en cuarentena pierde TODA conectividad de entrada y salida,
+# pero se conserva para el análisis forense. La decisión de eliminarlo es humana.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cuarentena
+  namespace: cobros
+spec:
+  podSelector:
+    matchLabels:
+      artcat.io/cuarentena: "true"
+  policyTypes: ["Ingress", "Egress"]
