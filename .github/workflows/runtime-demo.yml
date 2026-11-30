@@ -153,6 +153,7 @@ jobs:
             --set mode=deployment \
             --set image.repository=otel/opentelemetry-collector-k8s \
             --set config.exporters.debug.verbosity=detailed \
+            --set config.receivers.otlp.protocols.http.endpoint=0.0.0.0:4318 \
             --wait --timeout 5m
           kubectl get pods -n observabilidad
       - name: D · Ataque simulado → detección → contención automática → MTTD/MTTC/MTTR
