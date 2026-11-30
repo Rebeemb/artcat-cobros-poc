@@ -154,6 +154,7 @@ jobs:
             --set image.repository=otel/opentelemetry-collector-k8s \
             --set config.exporters.debug.verbosity=detailed \
             --set config.receivers.otlp.protocols.http.endpoint=0.0.0.0:4318 \
+            --set 'config.service.pipelines.metrics.receivers={otlp}' \
             --wait --timeout 5m
           kubectl get pods -n observabilidad
       - name: D · Ataque simulado → detección → contención automática → MTTD/MTTC/MTTR
@@ -165,9 +166,12 @@ jobs:
           python3 runtime/respuesta_automatizada.py
       - name: E · Evidencia — el OpenTelemetry Collector recibió las alertas y las métricas
         run: |
-          sleep 5
-          LOGS=$(kubectl logs -n observabilidad deploy/otel-opentelemetry-collector --tail=400)
-          echo "$LOGS" | grep -E "service.name|artcat\.|SeverityText|Body: Str\(Artcat|-> Name: artcat|Value: [0-9]" | head -60
+          sleep 8
+          LOGS=$(kubectl logs -n observabilidad deploy/otel-opentelemetry-collector)
+          echo "=== Alertas de Falco recibidas como LOGS OTLP ==="
+          echo "$LOGS" | grep -E "service.name: Str\(artcat-soar|SeverityText|Body: Str\(Artcat|artcat.regla|artcat.amenaza_mitre" | head -20
+          echo "=== MTTD / MTTC / MTTR recibidos como MÉTRICAS OTLP ==="
+          echo "$LOGS" | grep -A6 -E "Name: artcat.incidente" | grep -E "Name: artcat|Value:" | head -12
           echo "$LOGS" | grep -q "artcat.incidente.mttd" && echo "RESULTADO: ALERTAS Y MÉTRICAS RECIBIDAS POR OPENTELEMETRY (OTLP)"
       - name: Estado final (Pod en cuarentena conservado para análisis forense)
         if: always()
