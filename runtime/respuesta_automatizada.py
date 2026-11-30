@@ -12,10 +12,49 @@ Flujo (playbook SOAR "intento de escape de contenedor"):
   5. Decisión HUMANA: análisis forense y eliminación del Pod en cuarentena.
 Mide MTTD, MTTC y MTTR y los publica en el resumen de GitHub Actions.
 """
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, time, urllib.request
 from datetime import datetime, timezone, timedelta
 
 NS = "cobros"
+OTLP = os.environ.get("OTLP_URL")  # p. ej. http://localhost:4318 (OpenTelemetry Collector)
+
+
+def _attr(k, v):
+    if isinstance(v, (int, float)):
+        return {"key": k, "value": {"doubleValue": float(v)}}
+    return {"key": k, "value": {"stringValue": str(v)}}
+
+
+def _post(ruta, cuerpo):
+    req = urllib.request.Request(OTLP + ruta, data=json.dumps(cuerpo).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.status
+
+
+def enviar_otel(alertas, metricas, pod):
+    """Integra la respuesta con OpenTelemetry: alertas como logs OTLP y MTTD/MTTC/MTTR como métricas OTLP."""
+    if not OTLP:
+        return
+    res = {"attributes": [_attr("service.name", "artcat-soar"), _attr("deployment.environment", "laboratorio-l14")]}
+    registros = []
+    for e in alertas:
+        ns = int(parse_falco_time(e["time"]).timestamp() * 1e9)
+        registros.append({"timeUnixNano": str(ns), "severityText": e["priority"].upper(),
+                          "severityNumber": 21 if e["priority"].lower() == "critical" else 13,
+                          "body": {"stringValue": e["output"]},
+                          "attributes": [_attr("artcat.regla", e["rule"]), _attr("k8s.pod.name", pod),
+                                         _attr("artcat.amenaza_mitre", ",".join(t for t in e.get("tags", []) if t.startswith("T")))]})
+    ahora_ns = str(int(time.time() * 1e9))
+    metr = [{"name": f"artcat.incidente.{n}", "unit": "s",
+             "gauge": {"dataPoints": [{"asDouble": v, "timeUnixNano": ahora_ns, "attributes": [_attr("k8s.pod.name", pod)]}]}}
+            for n, v in metricas.items()]
+    try:
+        a = _post("/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"scope": {"name": "artcat.respuesta"}, "logRecords": registros}]}]})
+        b = _post("/v1/metrics", {"resourceMetrics": [{"resource": res, "scopeMetrics": [{"scope": {"name": "artcat.respuesta"}, "metrics": metr}]}]})
+        print(f"OpenTelemetry: {len(registros)} alertas (logs OTLP, HTTP {a}) y {len(metr)} métricas (HTTP {b}) enviadas al Collector")
+    except Exception as ex:  # la telemetría no debe detener la respuesta al incidente
+        print(f"AVISO: no se pudo enviar a OpenTelemetry: {ex}")
 
 
 def sh(cmd, check=True):
@@ -108,6 +147,7 @@ def main():
     mttd = (t_det - t0).total_seconds()
     mttc = (t_cont - t0).total_seconds()
     mttr = (t_rec - t0).total_seconds()
+    enviar_otel(todas, {"mttd": round(mttd, 3), "mttc": round(mttc, 3), "mttr": round(mttr, 3)}, pod)
 
     filas = "\n".join(f"| {e['time'][11:23]} | {e['priority']} | {e['rule']} | "
                       f"{', '.join(t for t in e.get('tags', []) if t.startswith(('T0','T1','T2')))} |" for e in todas)

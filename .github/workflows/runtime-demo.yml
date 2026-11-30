@@ -146,8 +146,28 @@ jobs:
           kubectl rollout status ds/falco -n falco --timeout=5m
           sleep 20
           kubectl logs -n falco -l app.kubernetes.io/name=falco -c falco --tail=30
+      - name: Instalar OpenTelemetry Collector (estándar abierto de telemetría)
+        run: |
+          helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+          helm install otel open-telemetry/opentelemetry-collector -n observabilidad --create-namespace \
+            --set mode=deployment \
+            --set image.repository=otel/opentelemetry-collector-k8s \
+            --set config.exporters.debug.verbosity=detailed \
+            --wait --timeout 5m
+          kubectl get pods -n observabilidad
       - name: D · Ataque simulado → detección → contención automática → MTTD/MTTC/MTTR
-        run: python3 runtime/respuesta_automatizada.py
+        env:
+          OTLP_URL: http://localhost:4318
+        run: |
+          kubectl port-forward -n observabilidad svc/otel-opentelemetry-collector 4318:4318 > /tmp/pf.log 2>&1 &
+          sleep 5
+          python3 runtime/respuesta_automatizada.py
+      - name: E · Evidencia — el OpenTelemetry Collector recibió las alertas y las métricas
+        run: |
+          sleep 5
+          LOGS=$(kubectl logs -n observabilidad deploy/otel-opentelemetry-collector --tail=400)
+          echo "$LOGS" | grep -E "service.name|artcat\.|SeverityText|Body: Str\(Artcat|-> Name: artcat|Value: [0-9]" | head -60
+          echo "$LOGS" | grep -q "artcat.incidente.mttd" && echo "RESULTADO: ALERTAS Y MÉTRICAS RECIBIDAS POR OPENTELEMETRY (OTLP)"
       - name: Estado final (Pod en cuarentena conservado para análisis forense)
         if: always()
         run: |
